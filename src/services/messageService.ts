@@ -16,7 +16,9 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { updateParameter } from '@/utils/parameterUtils';
-import { useCallback } from 'react';
+
+import { useCallback, useEffect, useRef } from 'react';
+import { WorkerMessageType, WorkerResponseMessage } from '@/worker/types';
 import { PARAMETRIC_MODELS } from '@/lib/utils';
 
 function messageSentConversationUpdate(
@@ -452,7 +454,6 @@ export function useEditMessageMutation() {
   });
 }
 
-
 export function useRetryMessageMutation() {
   const { conversation, updateConversationAsync } = useConversation();
 
@@ -512,11 +513,110 @@ export function useChangeParameters() {
     useUpdateMessageOptimisticMutation();
   const queryClient = useQueryClient();
   const { conversation } = useConversation();
+  const { mutateAsync: sendContentAsync } = useSendContentMutation({
+    conversation,
+  });
+  const preflightWorkerRef = useRef<Worker | null>(null);
+  const latestRequestRef = useRef<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const createRequestId = useCallback(
+    () =>
+      typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? crypto.randomUUID()
+        : Math.random().toString(36).slice(2),
+    [],
+  );
+
+  const ensurePreflightWorker = useCallback(() => {
+    if (typeof window === 'undefined' || typeof Worker === 'undefined') {
+      return null;
+    }
+    if (!preflightWorkerRef.current) {
+      preflightWorkerRef.current = new Worker(
+        new URL('../worker/worker.ts', import.meta.url),
+        { type: 'module' },
+      );
+    }
+    return preflightWorkerRef.current;
+  }, []);
+
+  useEffect(
+    () => () => {
+      preflightWorkerRef.current?.terminate();
+      preflightWorkerRef.current = null;
+    },
+    [],
+  );
+
+  const runPreflight = useCallback(
+    async (code: string, signal?: AbortSignal) => {
+      if (typeof window === 'undefined') {
+        return Promise.resolve();
+      }
+      const worker = ensurePreflightWorker();
+      if (!worker) {
+        return Promise.resolve();
+      }
+
+      const requestId = createRequestId();
+      return await new Promise<void>((resolve, reject) => {
+        let timeoutId = 0;
+
+        const handleMessage = (event: MessageEvent<WorkerResponseMessage>) => {
+          if (event.data.id !== requestId) return;
+          cleanup();
+          if (event.data.err) {
+            reject(event.data.err);
+          } else {
+            resolve();
+          }
+        };
+
+        const handleError = (event: ErrorEvent) => {
+          cleanup();
+          reject(event.error ?? new Error(event.message));
+        };
+
+        const handleAbort = () => {
+          cleanup();
+          reject(new DOMException('Aborted', 'AbortError'));
+        };
+
+        const cleanup = () => {
+          window.clearTimeout(timeoutId);
+          worker.removeEventListener('message', handleMessage);
+          worker.removeEventListener('error', handleError);
+          signal?.removeEventListener('abort', handleAbort);
+        };
+
+        worker.addEventListener('message', handleMessage);
+        worker.addEventListener('error', handleError);
+        signal?.addEventListener('abort', handleAbort);
+
+        timeoutId = window.setTimeout(() => {
+          cleanup();
+          reject(new Error('OpenSCAD preflight timed out'));
+        }, 5000);
+
+        worker.postMessage({
+          id: requestId,
+          type: WorkerMessageType.PREVIEW,
+          data: {
+            code,
+            params: [],
+            fileType: 'stl',
+          },
+        });
+      });
+    },
+    [ensurePreflightWorker, createRequestId],
+  );
 
   return useCallback(
     (message: Message | null, updatedParameters: Parameter[]) => {
       if (!message) return;
 
+      const previousContent = message.content;
       let newCode = message.content.artifact?.code ?? '';
       updatedParameters.forEach((param) => {
         if (param.name.length > 0) {
@@ -550,8 +650,83 @@ export function useChangeParameters() {
           },
         },
       );
+
+      const artifactCode = newContent.artifact?.code;
+      if (!artifactCode) {
+        return;
+      }
+
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      abortControllerRef.current = new AbortController();
+      const { signal } = abortControllerRef.current;
+
+      const requestId = createRequestId();
+      latestRequestRef.current = requestId;
+
+      runPreflight(artifactCode, signal)
+        .then(() => {
+          if (latestRequestRef.current === requestId) {
+            latestRequestRef.current = null;
+          }
+        })
+        .catch(async (error) => {
+          if (error.name === 'AbortError') return;
+          if (latestRequestRef.current !== requestId) return;
+          latestRequestRef.current = null;
+          console.error('OpenSCAD preflight failed', error);
+
+          updateMessageOptimistic(
+            {
+              message: { ...message, content: previousContent },
+            },
+            {
+              onError(revertError, _variables, context) {
+                if (revertError) {
+                  console.error(
+                    'Failed to revert message after preflight error',
+                    revertError,
+                  );
+                }
+                if (context?.oldMessages) {
+                  queryClient.setQueryData(
+                    ['messages', conversation.id],
+                    context.oldMessages,
+                  );
+                }
+              },
+            },
+          );
+
+          const formattedError =
+            typeof error === 'object' && error !== null && 'stdErr' in error
+              ? Array.isArray((error as { stdErr?: string[] }).stdErr)
+                ? (error as { stdErr?: string[] }).stdErr!.join('\n')
+                : String((error as { stdErr?: string }).stdErr ?? '')
+              : error instanceof Error
+                ? error.message
+                : 'Unknown OpenSCAD error';
+
+          try {
+            await sendContentAsync({
+              text: 'Fix parameter adjustment',
+              error: formattedError,
+              model: message.content.model ?? 'fast',
+            });
+          } catch (sendError) {
+            console.error('Failed to send auto-fix request', sendError);
+          }
+        });
     },
-    [updateMessageOptimistic, queryClient, conversation.id],
+    [
+      updateMessageOptimistic,
+      queryClient,
+      conversation.id,
+      runPreflight,
+      sendContentAsync,
+      createRequestId,
+    ],
   );
 }
 
